@@ -3,6 +3,24 @@
 All notable changes to XDev are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/), adheres to [SemVer](https://semver.org/).
 
+## [1.0.0-rc.5] - 2026-11-29
+
+本版包含八轮串行审计后完成的 F01–F11 修复，使用独立修复分支发布，不覆盖 RC4 或主分支。构建及发布状态见 [RC5 发布说明](<docs/releases/1.0.0-rc.5.md>)。
+
+### Fixed
+
+- Profile 导入共用 PATH 迁移、镜像事务和代理应用入口；保存失败保留原状态，显式空镜像可清空，缺失或 null 保留原配置。
+- 所有安装结束后统一恢复显式活动版本；拒绝冲突选择和失败版本激活，重复工具版本只处理一次。
+- CLI/GUI 使用共用 Profile 结构与工具恢复流程，补齐收藏、自定义工具定义的导出、注册、幂等及失败回滚。
+- 嵌套 Plugin 配置快照递归复制，失败事务不再污染原配置。
+- 前端版本请求校验代际；批量终态刷新版本表，后台刷新保留用户当前选择和展开状态。
+- 远程执行正确处理引号及带空格参数，保留 Windows/UNC 路径，继续使用受校验 argv 执行。
+
+### Compatibility
+
+- 保留 RC4 的 Wails 3 桌面模型、发布签名、自更新通道与五平台产物命名。
+- 收藏与自定义工具按名称合并；相同有效定义幂等，冲突定义报告错误，不覆盖目标已有工具。
+
 ## [1.0.0-rc.4] - 2026-11-23
 
 本版将 R20261122 的缺陷修复整合到 RC3 主分支，保留 Wails 3、现有品牌与主题、安装会话协调和签名自更新。发布状态与验收范围见 [RC4 发布说明](<docs/releases/1.0.0-rc.4.md>)。
