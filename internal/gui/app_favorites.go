@@ -88,16 +88,19 @@ func (a *App) AddFavorite(toolName string) error {
 	if !ok {
 		return fmt.Errorf("tool %q not found", toolName)
 	}
-	a.favorites = append(a.favorites, FavoriteInfo{
+	next := append(append([]FavoriteInfo{}, a.favorites...), FavoriteInfo{
 		Name:        toolName,
 		DisplayName: p.DisplayName(),
 		Category:    p.Category(),
 		AddedAt:     time.Now().Format("2006-01-02"),
 	})
 	if m := p.Manifest(); m != nil {
-		a.favorites[len(a.favorites)-1].FormFactor = m.EffectiveFormFactor()
+		next[len(next)-1].FormFactor = m.EffectiveFormFactor()
 	}
-	a.saveFavorites()
+	if err := a.saveJSONToCache("favorites.json", next); err != nil {
+		return fmt.Errorf("save favorites: %w", err)
+	}
+	a.favorites = next
 	return nil
 }
 
@@ -107,8 +110,11 @@ func (a *App) RemoveFavorite(toolName string) error {
 	defer a.favMu.Unlock()
 	for i, f := range a.favorites {
 		if f.Name == toolName {
-			a.favorites = append(a.favorites[:i], a.favorites[i+1:]...)
-			a.saveFavorites()
+			next := append(append([]FavoriteInfo{}, a.favorites[:i]...), a.favorites[i+1:]...)
+			if err := a.saveJSONToCache("favorites.json", next); err != nil {
+				return fmt.Errorf("save favorites: %w", err)
+			}
+			a.favorites = next
 			return nil
 		}
 	}

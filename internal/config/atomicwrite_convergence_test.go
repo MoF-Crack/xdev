@@ -166,7 +166,9 @@ func TestAtomicWriteCallSitesConverged(t *testing.T) {
 		"internal/discovery/scheduler.go":      4, // sniff cache + .bak + manifest 写回
 		"internal/manifest/manifest.go":        2, // YAML updates; cache write moved into the snapshot loader
 		"internal/manifest/catalog_sources.go": 1, // same third call site, now keyed by the parsed source snapshot
-		"internal/gui/app_custom_tools.go":     1,
+		"internal/profile/custom.go":           1, // shared CLI/GUI registration retains atomic publication
+		"internal/profile/favorites.go":        1, // portable favorite merge
+
 	}
 	for rel, want := range atomicCallSites {
 		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))

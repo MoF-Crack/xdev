@@ -99,13 +99,13 @@ type SniffConfig struct {
 
 // CustomToolConfig represents a user-defined custom tool added through the GUI.
 type CustomToolConfig struct {
-	Name        string `yaml:"name"`
-	DisplayName string `yaml:"display_name,omitempty"`
-	SourceURL   string `yaml:"source_url"`
-	SourceType  string `yaml:"source_type"` // github|html|npm
-	Pattern     string `yaml:"pattern,omitempty"`
-	Shim        string `yaml:"shim,omitempty"`
-	EnvVar      string `yaml:"env_var,omitempty"`
+	Name        string `yaml:"name" json:"name"`
+	DisplayName string `yaml:"display_name,omitempty" json:"displayName"`
+	SourceURL   string `yaml:"source_url" json:"sourceURL"`
+	SourceType  string `yaml:"source_type" json:"sourceType"` // github|html|npm
+	Pattern     string `yaml:"pattern,omitempty" json:"pattern"`
+	Shim        string `yaml:"shim,omitempty" json:"shim"`
+	EnvVar      string `yaml:"env_var,omitempty" json:"envVar"`
 }
 
 // MigrationConfig controls how local tools are migrated into xdev
@@ -257,7 +257,7 @@ func (c *Config) cloneLocked() *Config {
 	}
 	cp.Plugin = make(map[string]interface{}, len(c.Plugin))
 	for k, v := range c.Plugin {
-		cp.Plugin[k] = v
+		cp.Plugin[k] = clonePluginValue(v)
 	}
 	cp.Aliases = make(map[string]string, len(c.Aliases))
 	for k, v := range c.Aliases {
@@ -266,6 +266,61 @@ func (c *Config) cloneLocked() *Config {
 	cp.Core.MirrorPreference = append([]string(nil), c.Core.MirrorPreference...)
 	cp.CustomTools = append([]CustomToolConfig(nil), c.CustomTools...)
 	return &cp
+}
+
+// clonePluginValue copies containers produced by YAML decoding. Scalars retain
+// their original types; JSON round-tripping would change numbers and map keys.
+func clonePluginValue(value interface{}) interface{} {
+	switch v := value.(type) {
+	case map[string]interface{}:
+		if v == nil {
+			return map[string]interface{}(nil)
+		}
+		n := make(map[string]interface{}, len(v))
+		for k, child := range v {
+			n[k] = clonePluginValue(child)
+		}
+		return n
+	case map[interface{}]interface{}:
+		if v == nil {
+			return map[interface{}]interface{}(nil)
+		}
+		n := make(map[interface{}]interface{}, len(v))
+		for k, child := range v {
+			n[k] = clonePluginValue(child)
+		}
+		return n
+	case []interface{}:
+		if v == nil {
+			return []interface{}(nil)
+		}
+		n := make([]interface{}, len(v))
+		for i, child := range v {
+			n[i] = clonePluginValue(child)
+		}
+		return n
+	case map[string]string:
+		if v == nil {
+			return map[string]string(nil)
+		}
+		n := make(map[string]string, len(v))
+		for k, child := range v {
+			n[k] = child
+		}
+		return n
+	case []string:
+		if v == nil {
+			return []string(nil)
+		}
+		return append(make([]string, 0, len(v)), v...)
+	case []byte:
+		if v == nil {
+			return []byte(nil)
+		}
+		return append(make([]byte, 0, len(v)), v...)
+	default:
+		return value
+	}
 }
 
 // GetPathMode returns the PATH management mode, defaulting to "shim".

@@ -10,10 +10,13 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	profiles "github.com/xmdemt/xdev/internal/profile"
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -121,22 +124,17 @@ func newExportCmd() *cobra.Command {
 			envVars, skipped := collectExportEnvVars()
 			profile["envVars"] = envVars
 
-			// Collect GUI favorites and custom tools from the cache dir.
-			// These are stored as raw JSON so the CLI does not need to
-			// depend on the gui package's struct definitions; the data is
-			// passed through verbatim.
-			if favRaw, err := os.ReadFile(filepath.Join(cfg.Core.CacheDir, "favorites.json")); err == nil {
-				var favs json.RawMessage
-				if json.Unmarshal(favRaw, &favs) == nil {
-					profile["favorites"] = favs
+			// Export portable identities and the actual config store, never stale cache definitions.
+			favorites := []profiles.Favorite{}
+			if raw, e := os.ReadFile(filepath.Join(cfg.Core.CacheDir, "favorites.json")); e == nil {
+				if e = json.Unmarshal(raw, &favorites); e != nil {
+					return fmt.Errorf("read favorites: %w", e)
 				}
+			} else if !os.IsNotExist(e) {
+				return fmt.Errorf("read favorites: %w", e)
 			}
-			if ctRaw, err := os.ReadFile(filepath.Join(cfg.Core.CacheDir, "custom_tools.json")); err == nil {
-				var cts json.RawMessage
-				if json.Unmarshal(ctRaw, &cts) == nil {
-					profile["customTools"] = cts
-				}
-			}
+			profile["favorites"] = favorites
+			profile["customTools"] = append([]config.CustomToolConfig{}, cfg.CustomTools...)
 
 			data, err := json.MarshalIndent(profile, "", "  ")
 			if err != nil {
@@ -206,28 +204,17 @@ func newImportCmd() *cobra.Command {
 				return err
 			}
 
-			var profile struct {
-				Version  string             `json:"version"`
-				PathMode string             `json:"pathMode"`
-				Proxy    config.ProxyConfig `json:"proxy"`
-				Mirrors  map[string]string  `json:"mirrors"`
-				Tools    []struct {
-					Tool    string `json:"tool"`
-					Version string `json:"version"`
-					Active  string `json:"active"`
-				} `json:"tools"`
-				EnvVars []struct {
-					Name  string `json:"name"`
-					Value string `json:"value"`
-					Level string `json:"level"`
-				} `json:"envVars"`
-				Favorites   json.RawMessage `json:"favorites,omitempty"`
-				CustomTools json.RawMessage `json:"customTools,omitempty"`
-			}
+			var profile profiles.Document
 
 			if err := json.Unmarshal(data, &profile); err != nil {
 				return fmt.Errorf("parse file: %w", err)
 			}
+
+			activeVersions, err := profile.ActiveVersions()
+			if err != nil {
+				return err
+			}
+			var importErrors []error
 
 			cfg := Cfg()
 			_, reg := loadCatalogAndRegistry()
@@ -251,7 +238,7 @@ func newImportCmd() *cobra.Command {
 			// 必须逐项用 util.IsSafeHTTPSExternalURL 校验（与 GUI 的
 			// ImportProfile 同一函数、同一语义）：非 https、localhost、
 			// 内网/保留地址一律不写入 cfg.Mirror，只报告错误。
-			if len(profile.Mirrors) > 0 {
+			if profile.Mirrors != nil {
 				safeMirrors := make(map[string]string, len(profile.Mirrors))
 				for name, mirrorURL := range profile.Mirrors {
 					if err := util.IsSafeHTTPSExternalURL(mirrorURL); err != nil {
@@ -261,11 +248,36 @@ func newImportCmd() *cobra.Command {
 					safeMirrors[name] = mirrorURL
 				}
 				// 全部被拒绝时不覆盖既有 mirrors（不写入空集合）。
-				if len(safeMirrors) > 0 {
-					cfg.Mirror = safeMirrors
-					cfg.Save()
+				if len(profile.Mirrors) == 0 || len(safeMirrors) > 0 {
+					if err := cfg.Update(func(next *config.Config) error { next.Mirror = safeMirrors; return nil }); err != nil {
+						return fmt.Errorf("set mirrors: %w", err)
+					}
 				}
 			}
+
+			blockedCustomTools := make(map[string]bool)
+			for _, ct := range profile.CustomTools {
+				found := false
+				for _, old := range cfg.CustomTools {
+					if old.Name == ct.Name {
+						found = true
+						if !profiles.SameCustomTool(old, ct) {
+							blockedCustomTools[ct.Name] = true
+							importErrors = append(importErrors, fmt.Errorf("custom tool %s: conflicting existing definition", ct.Name))
+						}
+						break
+					}
+				}
+				if found {
+					continue
+				}
+				_, err := profiles.RegisterCustomTool(cmd.Context(), cfg, ct, func(name string) bool { _, ok := reg.Get(name); return ok })
+				if err != nil {
+					blockedCustomTools[ct.Name] = true
+					importErrors = append(importErrors, fmt.Errorf("custom tool %s: %w", ct.Name, err))
+				}
+			}
+			_, reg = loadCatalogAndRegistry()
 
 			// Install tools
 			ctx := context.Background()
@@ -274,17 +286,22 @@ func newImportCmd() *cobra.Command {
 			// 上面 :236 的门随旧实例一起被丢弃——不补这一行，profile import
 			// 的安装/激活阶段会重新写注册表（noEnvWrite 回落零值 false）。
 			ins.SetNoEnvWrite(NoPathFix())
+			installed := 0
+			failed := 0
 			var items []installer.BatchInstallItem
-			for _, t := range profile.Tools {
+			for _, t := range profile.UniqueTools() {
+				if blockedCustomTools[t.Tool] {
+					failed++
+					continue
+				}
 				items = append(items, installer.BatchInstallItem{
 					ToolName: t.Tool,
 					Version:  t.Version,
 				})
 			}
 
-			installed := 0
-			failed := 0
 			results := ins.InstallMany(ctx, items)
+			readyVersions := make(map[string]map[string]bool)
 			for _, r := range results {
 				if r.Status == "unsupported" {
 					fmt.Printf("  ✗ %s: unknown tool\n", r.Tool)
@@ -303,27 +320,37 @@ func newImportCmd() *cobra.Command {
 					continue
 				}
 				installed++
+				if readyVersions[r.Tool] == nil {
+					readyVersions[r.Tool] = make(map[string]bool)
+				}
+				readyVersions[r.Tool][r.Version] = true
 
-				// Set active version
-				activeField := ""
-				for _, t := range profile.Tools {
-					if t.Tool == r.Tool {
-						activeField = t.Active
-						break
+			}
+			activeTools := make([]string, 0, len(activeVersions))
+			for tool := range activeVersions {
+				activeTools = append(activeTools, tool)
+			}
+			sort.Strings(activeTools)
+			for _, tool := range activeTools {
+				ver := activeVersions[tool]
+				if !readyVersions[tool][ver] {
+					continue
+				}
+				p, ok := reg.Get(tool)
+				if !ok {
+					continue
+				}
+				path, e := p.InstallDir(cfg.Core.InstallDir, ver)
+				if e == nil {
+					if info, statErr := os.Stat(path); statErr != nil || !info.IsDir() {
+						e = fmt.Errorf("version %s of %s is not installed", ver, tool)
 					}
 				}
-				if activeField == "true" {
-					p, ok := reg.Get(r.Tool)
-					if ok {
-						installPath, dirErr := p.InstallDir(cfg.Core.InstallDir, r.Version)
-						if dirErr != nil {
-							fmt.Printf("  ✗ %s use %s: %v\n", r.Tool, r.Version, dirErr)
-						} else if err := ins.Activate(p, installPath, r.Version); err != nil {
-							fmt.Printf("  ✗ %s use %s: %v\n", r.Tool, r.Version, err)
-						} else {
-							fmt.Printf("  ✔ %s@%s: activated\n", r.Tool, r.Version)
-						}
-					}
+				if e == nil {
+					e = ins.Activate(p, path, ver)
+				}
+				if e != nil {
+					importErrors = append(importErrors, fmt.Errorf("%s use %s: %w", tool, ver, e))
 				}
 			}
 
@@ -336,32 +363,20 @@ func newImportCmd() *cobra.Command {
 				}
 			}
 
-			// Restore GUI favorites and custom tools into the cache dir.
-			// The data is written verbatim so the GUI can pick it up on
-			// next load.
 			if len(profile.Favorites) > 0 {
-				favPath := filepath.Join(cfg.Core.CacheDir, "favorites.json")
-				if err := os.MkdirAll(cfg.Core.CacheDir, 0o755); err == nil {
-					if err := os.WriteFile(favPath, profile.Favorites, 0o644); err != nil {
-						fmt.Printf("  ✗ favorites: %v\n", err)
-					} else {
-						fmt.Printf("  ✔ favorites: restored\n")
+				favorites := []profiles.Favorite{}
+				for _, fav := range profile.Favorites {
+					if !blockedCustomTools[fav.Name] {
+						favorites = append(favorites, fav)
 					}
 				}
-			}
-			if len(profile.CustomTools) > 0 {
-				ctPath := filepath.Join(cfg.Core.CacheDir, "custom_tools.json")
-				if err := os.MkdirAll(cfg.Core.CacheDir, 0o755); err == nil {
-					if err := os.WriteFile(ctPath, profile.CustomTools, 0o644); err != nil {
-						fmt.Printf("  ✗ custom tools: %v\n", err)
-					} else {
-						fmt.Printf("  ✔ custom tools: restored\n")
-					}
+				if err := profiles.MergeFavorites(cfg.Core.CacheDir, favorites, func(name string) bool { _, ok := reg.Get(name); return ok }); err != nil {
+					importErrors = append(importErrors, err)
 				}
 			}
 
 			fmt.Printf("\nImport complete: %d installed, %d failed\n", installed, failed)
-			return nil
+			return errors.Join(importErrors...)
 		},
 	}
 }

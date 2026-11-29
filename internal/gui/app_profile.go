@@ -9,8 +9,8 @@
 //   - ExportProfile: save the current environment to a JSON file
 //   - ImportProfile: load and apply a previously exported profile
 //
-// Import applies settings in order: PATH mode → proxy → mirrors →
-// install tools → activate versions → env vars → favorites → custom tools.
+// Import applies settings in order: PATH mode → proxy → mirrors → custom
+// definitions → install tools → final active versions → env vars → favorites.
 package gui
 
 import (
@@ -18,11 +18,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/xmdemt/xdev/internal/config"
 	"github.com/xmdemt/xdev/internal/env"
+	profiles "github.com/xmdemt/xdev/internal/profile"
 	"github.com/xmdemt/xdev/internal/util"
 	"github.com/xmdemt/xdev/internal/version"
 )
@@ -100,6 +102,16 @@ func (a *App) ExportProfile(filePath string) error {
 	}
 	profile["envVars"] = envVars
 
+	favorites := []profiles.Favorite{}
+	a.favMu.RLock()
+	for _, fav := range a.favorites {
+		favorites = append(favorites, profiles.Favorite{Name: fav.Name})
+	}
+	a.favMu.RUnlock()
+	profile["favorites"] = favorites
+	custom := append([]config.CustomToolConfig{}, cfg.CustomTools...)
+	profile["customTools"] = custom
+
 	data, err := json.MarshalIndent(profile, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal profile: %w", err)
@@ -164,25 +176,16 @@ func (a *App) ImportProfile(filePath string) ImportResult {
 		return result
 	}
 
-	var profile struct {
-		Version  string             `json:"version"`
-		PathMode string             `json:"pathMode"`
-		Proxy    config.ProxyConfig `json:"proxy"`
-		Mirrors  map[string]string  `json:"mirrors"`
-		Tools    []struct {
-			Tool    string `json:"tool"`
-			Version string `json:"version"`
-			Active  string `json:"active"`
-		} `json:"tools"`
-		EnvVars []struct {
-			Name  string `json:"name"`
-			Value string `json:"value"`
-			Level string `json:"level"`
-		} `json:"envVars"`
-	}
+	var profile profiles.Document
 
 	if err := json.Unmarshal(data, &profile); err != nil {
 		result.Message = fmt.Sprintf("解析文件失败: %v", err)
+		return result
+	}
+
+	activeVersions, err := profile.ActiveVersions()
+	if err != nil {
+		result.Message = err.Error()
 		return result
 	}
 
@@ -191,18 +194,14 @@ func (a *App) ImportProfile(filePath string) ImportResult {
 	failed := 0
 
 	// Apply PATH mode（F-19/D17：写锁内操作实时配置）
-	if profile.PathMode != "" {
-		if err := a.mutateCfg(func(cfg *config.Config) error {
-			return cfg.SetPathMode(profile.PathMode)
-		}); err != nil {
+	if profile.PathMode != "" && profile.PathMode != a.getCfg().GetPathMode() {
+		if err := a.SetPathMode(profile.PathMode); err != nil {
 			errors = append(errors, fmt.Sprintf("set path mode: %v", err))
 		}
 	}
 
 	// Apply proxy settings
-	if err := a.mutateCfg(func(cfg *config.Config) error {
-		return cfg.SetProxy(profile.Proxy.HTTP, profile.Proxy.HTTPS, profile.Proxy.NoProxy, profile.Proxy.Enabled)
-	}); err != nil {
+	if err := a.SetProxyConfig(profile.Proxy.HTTP, profile.Proxy.HTTPS, profile.Proxy.NoProxy, profile.Proxy.Enabled); err != nil {
 		errors = append(errors, fmt.Sprintf("set proxy: %v", err))
 	}
 
@@ -211,7 +210,8 @@ func (a *App) ImportProfile(filePath string) ImportResult {
 	// 逐项用 util.IsSafeHTTPSExternalURL 校验后才写入 cfg.Mirror：明文 http、
 	// localhost、内网/保留地址等不安全项一律丢弃，并把该项计入 result.Errors
 	// （保持既有 result 结构，逐项追加错误消息）。
-	if len(profile.Mirrors) > 0 {
+	// nil means missing/null (preserve); a non-nil empty object is an explicit clear.
+	if profile.Mirrors != nil {
 		safeMirrors := make(map[string]string, len(profile.Mirrors))
 		for name, mirrorURL := range profile.Mirrors {
 			if err := util.IsSafeHTTPSExternalURL(mirrorURL); err != nil {
@@ -222,20 +222,50 @@ func (a *App) ImportProfile(filePath string) ImportResult {
 		}
 		// 只在校验后仍有合法项时落盘；全部被拒绝时保留用户既有 mirrors，
 		// 避免 profile 里的一批坏 URL 反而清空配置。
-		if len(safeMirrors) > 0 {
-			if err := a.mutateCfg(func(cfg *config.Config) error {
-				cfg.Mirror = safeMirrors
-				return cfg.Save()
-			}); err != nil {
+		if len(profile.Mirrors) == 0 || len(safeMirrors) > 0 {
+			if err := a.SetMirrorConfig(safeMirrors); err != nil {
 				errors = append(errors, fmt.Sprintf("set mirrors: %v", err))
 			}
 		}
 	}
 
+	// Merge portable tool definitions before installing versions that use them.
+	// Existing equal definitions are idempotent; conflicting definitions are not overwritten.
+	blockedCustomTools := make(map[string]bool)
+	for _, ct := range profile.CustomTools {
+		found := false
+		for _, existing := range a.getCfg().CustomTools {
+			if existing.Name == ct.Name {
+				found = true
+				if !profiles.SameCustomTool(existing, ct) {
+					blockedCustomTools[ct.Name] = true
+					errors = append(errors, fmt.Sprintf("custom tool %s: conflicting existing definition", ct.Name))
+				}
+				break
+			}
+		}
+		if found {
+			continue
+		}
+		r := a.AddCustomTool(ct.Name, ct.DisplayName, ct.SourceURL, ct.SourceType, ct.Pattern, ct.Shim, ct.EnvVar)
+		if !r.Success {
+			blockedCustomTools[ct.Name] = true
+			errors = append(errors, fmt.Sprintf("custom tool %s: %s", ct.Name, r.Message))
+		}
+	}
+
+	// Only versions that were already installed or completed successfully may
+	// participate in final activation; a failed install can leave a partial directory.
+	readyVersions := make(map[string]map[string]bool)
 	// Install tools
 	registry := a.getRegistry()
 	if registry != nil {
-		for _, t := range profile.Tools {
+		for _, t := range profile.UniqueTools() {
+			if blockedCustomTools[t.Tool] {
+				failed++
+				errors = append(errors, fmt.Sprintf("%s@%s: custom tool definition was rejected", t.Tool, t.Version))
+				continue
+			}
 			if _, ok := registry.Get(t.Tool); ok {
 				// Check if already installed
 				installedVersions := a.installedVersions(t.Tool)
@@ -247,34 +277,42 @@ func (a *App) ImportProfile(filePath string) ImportResult {
 					}
 				}
 
-				// B-06（票 29 / P1-19）：本项若由下面的 InstallTool 安装
-				// （后台安装路径），就绝不能再调 UseVersion —— 安装本身已经
-				// 完成激活，而旧代码会对这个「刚下安装意图、版本目录尚未落地」
-				// 的版本调用 UseVersion → Activate 在缺失的 installPath 上失败
-				// → result.Errors 里出现一条假错误（导入报告「失败」但工具其实
-				// 装好了）。UseVersion 只用于切换**已安装**版本。
-				justInstalled := false
+				// InstallTool returns only after its install session reaches a terminal outcome.
 				if !alreadyInstalled {
 					if err := installToolForProfile(a, t.Tool, t.Version); err != nil {
 						failed++
 						errors = append(errors, fmt.Sprintf("%s@%s: %v", t.Tool, t.Version, err))
 						continue
 					}
-					justInstalled = true
 				}
 
 				installed++
-
-				// Set active version
-				if t.Active == "true" && !justInstalled {
-					if err := a.UseVersion(t.Tool, t.Version); err != nil {
-						errors = append(errors, fmt.Sprintf("%s use %s: %v", t.Tool, t.Version, err))
-					}
+				if readyVersions[t.Tool] == nil {
+					readyVersions[t.Tool] = make(map[string]bool)
 				}
+				readyVersions[t.Tool][t.Version] = true
+
 			} else {
 				failed++
 				errors = append(errors, fmt.Sprintf("%s: 未知工具", t.Tool))
 			}
+		}
+	}
+
+	// Restore the explicit selection after every installer has completed; a later
+	// non-active entry must not replace it through install-time activation.
+	activeTools := make([]string, 0, len(activeVersions))
+	for tool := range activeVersions {
+		activeTools = append(activeTools, tool)
+	}
+	sort.Strings(activeTools)
+	for _, tool := range activeTools {
+		version := activeVersions[tool]
+		if !readyVersions[tool][version] {
+			continue
+		}
+		if err := a.UseVersion(tool, version); err != nil {
+			errors = append(errors, fmt.Sprintf("%s use %s: %v", tool, version, err))
 		}
 	}
 
@@ -294,6 +332,17 @@ func (a *App) ImportProfile(filePath string) ImportResult {
 		}
 		if err := env.SetUserEnvVar(e.Name, e.Value); err != nil {
 			errors = append(errors, fmt.Sprintf("env %s: %v", e.Name, err))
+		}
+	}
+
+	// Entity collections merge by name. Missing/null/empty collections do not
+	// remove unrelated local definitions or favorites.
+	for _, fav := range profile.Favorites {
+		if blockedCustomTools[fav.Name] {
+			continue
+		}
+		if err := a.AddFavorite(fav.Name); err != nil {
+			errors = append(errors, fmt.Sprintf("favorite %s: %v", fav.Name, err))
 		}
 	}
 

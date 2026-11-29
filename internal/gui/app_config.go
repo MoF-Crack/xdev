@@ -47,10 +47,15 @@ func (a *App) SetMirrorConfig(mirrors map[string]string) error {
 			return fmt.Errorf("mirror URL for %s is unsafe: %w", tool, err)
 		}
 	}
-	a.cfgMu.Lock()
-	defer a.cfgMu.Unlock()
-	a.cfg.Mirror = mirrors
-	return a.cfg.Save()
+	return a.mutateCfg(func(cfg *config.Config) error {
+		return cfg.Update(func(next *config.Config) error {
+			next.Mirror = make(map[string]string, len(mirrors))
+			for name, value := range mirrors {
+				next.Mirror[name] = value
+			}
+			return nil
+		})
+	})
 }
 
 // RunDiagnostics performs basic health checks and returns results.
@@ -253,12 +258,14 @@ func (a *App) GetProxyConfig() ProxyInfo {
 
 // SetProxyConfig updates proxy settings and reconfigures the HTTP client.
 func (a *App) SetProxyConfig(http, https, noProxy string, enabled bool) error {
-	if err := a.mutateCfg(func(cfg *config.Config) error {
-		return cfg.SetProxy(http, https, noProxy, enabled)
-	}); err != nil {
+	// Serialize persistence and client publication as one application operation.
+	// A second setter cannot publish its client between this save and apply.
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	if err := a.cfg.SetProxy(http, https, noProxy, enabled); err != nil {
 		return err
 	}
-	remote.ConfigureHTTPClient(a.getCfg().GetProxyURL("https"))
+	remote.ConfigureHTTPClient(a.cfg.GetProxyURL("https"))
 	return nil
 }
 

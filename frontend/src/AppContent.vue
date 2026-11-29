@@ -97,6 +97,7 @@ const EnvironmentVariablesPage = defineAsyncComponent(() => import('./pages/Envi
 const IsolationPage = defineAsyncComponent(() => import('./pages/IsolationPage.vue'));
 const RemoteDevelopmentPage = defineAsyncComponent(() => import('./pages/RemoteDevelopmentPage.vue'));
 const AboutPage = defineAsyncComponent(() => import('./pages/AboutPage.vue'));
+import { parseCommandArgs } from './utils/commandArgs.js';
 import { useInstall } from './composables/useInstall.js';
 import { createInstallCoordinator, confirmInstallAction } from './composables/useInstallCoordinator.js';
 const installCoordinator = createInstallCoordinator();
@@ -409,7 +410,7 @@ const { installAllUpdates } = useBatchUpdates({
   dialog,
   message,
   t,
-  loadUpdates: () => Promise.all([loadUpdates(), refreshTools(), loadDashboard(), loadFavorites()]),
+  loadUpdates: () => refreshAllInstallViews(),
   coordinator: installCoordinator,
   availableUpdates,
   setShowProgress: (v) => { showProgress.value = v; },
@@ -457,7 +458,6 @@ const favInstalledVers = ref([]);
 const favAvailableVers = ref([]);
 
 async function loadFavorites() {
-  favVersionExpanded.value = '';
   try {
     favorites.value = await window.go.gui.App.GetFavorites();
   } catch (e) {
@@ -504,60 +504,54 @@ async function toggleFavorite(toolName) {
 
 // ── Favorites version management ──
 
-async function openFavVersionManager(fav, force = false) {
-  if (!force && favVersionExpanded.value === fav.name) {
-    favVersionExpanded.value = '';
-    return;
-  }
-  favVersionExpanded.value = fav.name;
+let favVersionsRequest = 0;
+let dashVersionsRequest = 0;
+let detailVersionsRequest = 0;
+let detailDependenciesRequest = 0;
+watch(favVersionExpanded, () => { favVersionsRequest++; }, { flush: 'sync' });
+watch(dashVersionExpanded, () => { dashVersionsRequest++; }, { flush: 'sync' });
+watch(() => selectedTool.value?.name, () => { detailVersionsRequest++; detailDependenciesRequest++; }, { flush: 'sync' });
+watch(showDrawer, visible => { if (!visible) { detailVersionsRequest++; detailDependenciesRequest++; } }, { flush: 'sync' });
+
+async function refreshFavVersions(name) {
+  if (favVersionExpanded.value !== name) return;
+  const request = ++favVersionsRequest;
   try {
     const [installed, available] = await Promise.all([
-      window.go.gui.App.GetInstalledVersions(fav.name),
-      window.go.gui.App.GetAvailableVersions(fav.name),
+      window.go.gui.App.GetInstalledVersions(name), window.go.gui.App.GetAvailableVersions(name),
     ]);
-    // 票 25 (P1-22) 竞态守卫：慢响应期间用户可能已展开另一个收藏项，
-    // 无条件落盘会用旧条目覆盖新条目的版本列表（交错污染）。守卫失败
-    // 静默丢弃（对照本文件 toolDeps 的既有守卫写法）。
-    if (favVersionExpanded.value !== fav.name) {
-      console.debug('[AppContent] discarding stale fav versions response for', fav.name);
-      return;
-    }
-    favInstalledVers.value = installed || [];
-    favAvailableVers.value = available || [];
+    if (request !== favVersionsRequest || favVersionExpanded.value !== name) return;
+    favInstalledVers.value = installed || []; favAvailableVers.value = available || [];
   } catch (e) {
+    if (request !== favVersionsRequest || favVersionExpanded.value !== name) return;
+    favInstalledVers.value = []; favAvailableVers.value = [];
     console.error('Failed to load fav versions:', e);
-    // 同上：失败清零也必须落在当前展开的条目上。
-    if (favVersionExpanded.value !== fav.name) return;
-    favInstalledVers.value = [];
-    favAvailableVers.value = [];
   }
 }
-
-async function openDashVersionManager(tool, force = false) {
-  if (!force && dashVersionExpanded.value === tool.name) {
-    dashVersionExpanded.value = '';
-    return;
-  }
-  dashVersionExpanded.value = tool.name;
+async function openFavVersionManager(fav, force = false) {
+  if (!force && favVersionExpanded.value === fav.name) { favVersionExpanded.value = ''; return; }
+  favVersionExpanded.value = fav.name;
+  return refreshFavVersions(fav.name);
+}
+async function refreshDashVersions(name) {
+  if (dashVersionExpanded.value !== name) return;
+  const request = ++dashVersionsRequest;
   try {
     const [installed, available] = await Promise.all([
-      window.go.gui.App.GetInstalledVersions(tool.name),
-      window.go.gui.App.GetAvailableVersions(tool.name),
+      window.go.gui.App.GetInstalledVersions(name), window.go.gui.App.GetAvailableVersions(name),
     ]);
-    // 票 25 (P1-22) 竞态守卫：同 openFavVersionManager，比对仪表盘当前
-    // 展开的工具名，避免旧响应覆盖新工具的版本列表。
-    if (dashVersionExpanded.value !== tool.name) {
-      console.debug('[AppContent] discarding stale dashboard versions response for', tool.name);
-      return;
-    }
-    dashInstalledVers.value = installed || [];
-    dashAvailableVers.value = available || [];
+    if (request !== dashVersionsRequest || dashVersionExpanded.value !== name) return;
+    dashInstalledVers.value = installed || []; dashAvailableVers.value = available || [];
   } catch (e) {
+    if (request !== dashVersionsRequest || dashVersionExpanded.value !== name) return;
+    dashInstalledVers.value = []; dashAvailableVers.value = [];
     console.error('Failed to load dashboard versions:', e);
-    if (dashVersionExpanded.value !== tool.name) return;
-    dashInstalledVers.value = [];
-    dashAvailableVers.value = [];
   }
+}
+async function openDashVersionManager(tool, force = false) {
+  if (!force && dashVersionExpanded.value === tool.name) { dashVersionExpanded.value = ''; return; }
+  dashVersionExpanded.value = tool.name;
+  return refreshDashVersions(tool.name);
 }
 
 async function installDashVersion(toolName, version) {
@@ -737,7 +731,8 @@ async function execRemoteInstance(adapter, id, command) {
   remoteOperating.value = { ...remoteOperating.value, [id]: { ...remoteOperating.value[id], exec: true } };
   remoteOutputs.value = { ...remoteOutputs.value, [id]: '' };
   try {
-    const cmdParts = command.split(/\s+/);
+    const cmdParts = parseCommandArgs(command);
+    if (!cmdParts.length) throw new Error('Command is empty');
     remoteOutputs.value = { ...remoteOutputs.value, [id]: await window.go.gui.App.ExecRemoteInstance(adapter, id, cmdParts) };
   } catch (e) {
     remoteOutputs.value = { ...remoteOutputs.value, [id]: t('remote.exec_failed') + ': ' + e };
@@ -956,14 +951,15 @@ async function openDetail(tool) {
   availableVersions.value = [];
   // Spec 023: 竞态防护——打开前立即清空旧依赖，避免闪烁显示上一工具的数据。
   toolDeps.value = [];
+  const dependenciesRequest = ++detailDependenciesRequest;
   await loadVersions(tool.name);
   // Spec 023: 拉取依赖环境检查结果（竞态防护：仅当选中工具未变时才更新）。
   const requestedName = tool.name;
   try {
     const deps = await window.go.gui.App.CheckToolDependencies(requestedName) || [];
-    if (selectedTool.value?.name === requestedName) toolDeps.value = deps;
+    if (dependenciesRequest === detailDependenciesRequest && selectedTool.value?.name === requestedName && showDrawer.value) toolDeps.value = deps;
   } catch (e) {
-    if (selectedTool.value?.name === requestedName) toolDeps.value = [];
+    if (dependenciesRequest === detailDependenciesRequest && selectedTool.value?.name === requestedName && showDrawer.value) toolDeps.value = [];
     console.error('Failed to load tool dependencies:', e);
   }
 }
@@ -1012,6 +1008,8 @@ async function toggleCatalogFavorite(tool) {
 }
 
 async function loadVersions(toolName) {
+  if (selectedTool.value?.name !== toolName) return;
+  const request = ++detailVersionsRequest;
   try {
     const [installed, available] = await Promise.all([
       window.go.gui.App.GetInstalledVersions(toolName),
@@ -1020,7 +1018,7 @@ async function loadVersions(toolName) {
     // 票 25 (P1-22) 竞态守卫：两个入口是异步的，慢响应期间用户可能已切换
     // 选中工具；此时无条件落盘会把旧工具的版本列表写进抽屉，造成交错污染
     // （对照 openDetail 里 toolDeps 的同型守卫）。
-    if (selectedTool.value?.name !== toolName) {
+    if (request !== detailVersionsRequest || selectedTool.value?.name !== toolName || !showDrawer.value) {
       console.debug('[AppContent] discarding stale versions response for', toolName);
       return;
     }
@@ -1113,12 +1111,21 @@ onUnmounted(() => { formSelectorRequest.value?.resolve(''); });
 async function repairInstall(toolName, version) {
   return doInstall(toolName, version, null, '', true);
 }
+// Background refresh never opens or toggles a user's selection.
+async function refreshVisibleVersionData(toolNames = null) {
+  const affected = name => name && (!toolNames || toolNames.has(name));
+  const jobs = [];
+  if (affected(favVersionExpanded.value)) jobs.push(refreshFavVersions(favVersionExpanded.value));
+  if (affected(dashVersionExpanded.value)) jobs.push(refreshDashVersions(dashVersionExpanded.value));
+  if (showDrawer.value && affected(selectedTool.value?.name)) jobs.push(loadVersions(selectedTool.value.name));
+  await Promise.all(jobs);
+}
+async function refreshAllInstallViews(toolNames = null) {
+  await Promise.all([refreshTools(), loadDashboard(), loadFavorites(), loadUpdates()]);
+  await refreshVisibleVersionData(toolNames);
+}
 async function refreshInstallViews(toolName) {
-  const refreshExpandedFavorite = favVersionExpanded.value === toolName;
-  const refreshExpandedDashboard = dashVersionExpanded.value === toolName;
-  await Promise.all([loadVersions(toolName), refreshTools(), loadDashboard(), loadFavorites(), loadUpdates()]);
-  if (refreshExpandedFavorite) await openFavVersionManager({ name: toolName }, true);
-  if (refreshExpandedDashboard) await openDashVersionManager({ name: toolName }, true);
+  await refreshAllInstallViews(new Set([toolName]));
 }
 
 async function handleInstallComplete(data) {

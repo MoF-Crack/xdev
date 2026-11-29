@@ -15,10 +15,10 @@ import (
 	"regexp"
 	"strings"
 
-	"gopkg.in/yaml.v3"
-
 	"github.com/xmdemt/xdev/internal/config"
 	"github.com/xmdemt/xdev/internal/manifest"
+	"github.com/xmdemt/xdev/internal/plugin"
+	profiles "github.com/xmdemt/xdev/internal/profile"
 	"github.com/xmdemt/xdev/internal/remote"
 	"github.com/xmdemt/xdev/internal/util"
 )
@@ -143,217 +143,36 @@ func (a *App) PreviewCustomToolVersions(sourceURL, sourceType, pattern string) *
 // the catalog.  Returns a CustomToolResult with the discovered versions
 // on success, or error details on failure.
 func (a *App) AddCustomTool(name, displayName, sourceURL, sourceType, pattern, shim, envVar string) *CustomToolResult {
-	// --- Validate name ---
-	matched, err := regexp.MatchString(`^[a-z0-9-]+$`, name)
-	if err != nil || !matched {
-		return &CustomToolResult{
-			Success: false,
-			Message: "tool name must match ^[a-z0-9-]+$ (lowercase letters, digits, hyphens only)",
-		}
-	}
-
-	// --- B-05（票 29 / P1-18 + N-13）三重存在性门 ---
-	//
-	// 同名工具可以从三条不同路径混进 catalog/manifest 目录，任一条命中都
-	// 必须在**写盘之前**拒绝：
-	//   1) catalog 命中 —— 与内置（嵌入）manifest 或已加载的第三方 manifest
-	//      同名。嵌入优先的合并语义会把自定义工具追加的 Discovered 版本并进
-	//      内置版本表，等于污染内置工具；
-	//   2) cfg.CustomTools 命中 —— 上一次添加留下 config 记录（磁盘 yaml 可能
-	//      已被手工删除）。旧代码（:211-220）在这里无条件 append，N-13：
-	//      config 里出现两条同名记录；
-	//   3) 磁盘 manifest 已存在 —— 同名 yaml 未进 catalog（坏 yaml 被 loader
-	//      跳过、第三方手工放置）。catalog 检查看不见它，旧代码会用本次生成的
-	//      manifest 覆盖掉别人的文件。
-	// 第 3 条同时把「回滚只删本次新建的文件」变成平凡真值：越过此门后
-	// manifestPath 一定不存在，cfg.Save 失败时的 os.Remove 不可能删掉旧文件。
-	cfg := a.getCfg()
-	manifestPath := filepath.Join(cfg.Core.ManifestDir, name+".yaml")
-	if cat := a.getCat(); cat != nil {
-		if _, exists := cat.Tool(name); exists {
-			return &CustomToolResult{
-				Success: false,
-				Message: fmt.Sprintf("tool %q already exists in the catalog (built-in or loaded manifest); choose another name", name),
-			}
-		}
-	}
-	for _, ct := range cfg.CustomTools {
-		if ct.Name == name {
-			return &CustomToolResult{
-				Success: false,
-				Message: fmt.Sprintf("custom tool %q is already registered in the config", name),
-			}
-		}
-	}
-	if _, statErr := os.Stat(manifestPath); statErr == nil {
-		return &CustomToolResult{
-			Success: false,
-			Message: fmt.Sprintf("manifest %s already exists on disk; remove it before adding %q again", manifestPath, name),
-		}
-	} else if !os.IsNotExist(statErr) {
-		return &CustomToolResult{
-			Success: false,
-			Message: fmt.Sprintf("cannot inspect manifest path %s: %v", manifestPath, statErr),
-		}
-	}
-
-	// --- Validate shim name (F-08 / D11): 空则默认用工具名 ---
-	if shim != "" {
-		if err := util.ValidateShimName(shim); err != nil {
-			return &CustomToolResult{
-				Success: false,
-				Message: fmt.Sprintf("invalid shim name: %v", err),
-			}
-		}
-	}
-
-	// --- Validate envVar name (F-09 / D12): 空则默认 <NAME>_HOME ---
-	if envVar != "" {
-		if err := util.ValidateEnvVarName(envVar); err != nil {
-			return &CustomToolResult{
-				Success: false,
-				Message: fmt.Sprintf("invalid env var: %v", err),
-			}
-		}
-	}
-
-	// --- Validate sourceURL ---
-	if sourceURL == "" {
-		return &CustomToolResult{Success: false, Message: "source URL is required"}
-	}
-	switch sourceType {
-	case "github":
-		if strings.Contains(sourceURL, "://") || !strings.Contains(sourceURL, "/") {
-			return &CustomToolResult{
-				Success: false,
-				Message: "GitHub source must use owner/repo format (e.g. golang/go)",
-			}
-		}
-	case "html", "json", "npm":
-		// Validate via the same safety check used by the remote package
-		if err := util.IsSafeExternalURL(sourceURL); err != nil {
-			return &CustomToolResult{
-				Success: false,
-				Message: fmt.Sprintf("%s source URL is not safe: %v", sourceType, err),
-			}
-		}
-	}
-
-	// --- Default pattern for GitHub ---
-	if pattern == "" && sourceType == "github" {
-		pattern = `v?(\d+\.\d+\.\d+)$`
-	}
-
-	// --- Discover versions ---
-	// B-07：与 Preview 及下面的落盘块共用同一构造函数，三点字段完全一致。
-	rs := customToolRemote(sourceURL, sourceType, pattern)
-	versions, err := remote.DiscoverVersions(context.Background(), rs)
-	if err != nil {
-		return &CustomToolResult{
-			Success: false,
-			Message: fmt.Sprintf("discover versions: %v", err),
-		}
-	}
-	if len(versions) == 0 {
-		return &CustomToolResult{
-			Success: false,
-			Message: "no versions discovered from source",
-		}
-	}
-
-	// --- Convert to manifest.DiscoveredVersion ---
-	discoveredVersions := make([]manifest.DiscoveredVersion, 0, len(versions))
-	for _, v := range versions {
-		discoveredVersions = append(discoveredVersions, manifest.DiscoveredVersion{Version: v})
-	}
-
-	// --- Generate manifest YAML ---
-	yamlBytes, err := manifest.GenerateCustomManifest(name, displayName, shim, envVar, discoveredVersions)
-	if err != nil {
-		return &CustomToolResult{
-			Success: false,
-			Message: fmt.Sprintf("generate manifest: %v", err),
-		}
-	}
-
-	// --- Unmarshal, set remote block, remarshal ---
-	var tool manifest.Tool
-	if err := yaml.Unmarshal(yamlBytes, &tool); err != nil {
-		return &CustomToolResult{
-			Success: false,
-			Message: fmt.Sprintf("parse generated manifest: %v", err),
-		}
-	}
-	// B-07（持久化块）：这里是三构造点的第三处——落盘 manifest 的 remote
-	// 段。npm 类型必须写出 package，否则工具落盘后再做版本发现
-	// （sniff/mergeIntoManifest）仍会因 "npm remote: package is required"
-	// 失败，即死功能只修一半。
-	tool.Remote = customToolRemote(sourceURL, sourceType, pattern)
-	finalYaml, err := yaml.Marshal(&tool)
-	if err != nil {
-		return &CustomToolResult{
-			Success: false,
-			Message: fmt.Sprintf("marshal manifest: %v", err),
-		}
-	}
-
-	// --- Write manifest to disk ---
-	// 复用三重门已取的配置快照（getCfg 返回深拷贝），保证「门检查的路径」
-	// 与「写入的路径」是同一个值。
-	if err := os.MkdirAll(cfg.Core.ManifestDir, 0o755); err != nil {
-		return &CustomToolResult{
-			Success: false,
-			Message: fmt.Sprintf("create manifest dir: %v", err),
-		}
-	}
-	if err := util.AtomicWriteFile(manifestPath, finalYaml, 0o644); err != nil {
-		return &CustomToolResult{
-			Success: false,
-			Message: fmt.Sprintf("write manifest: %v", err),
-		}
-	}
-
-	// --- Update config ---
+	definition := config.CustomToolConfig{Name: name, DisplayName: displayName, SourceURL: sourceURL, SourceType: sourceType, Pattern: pattern, Shim: shim, EnvVar: envVar}
 	a.cfgMu.Lock()
-	a.cfg.CustomTools = append(a.cfg.CustomTools, config.CustomToolConfig{
-		Name:        name,
-		DisplayName: displayName,
-		SourceURL:   sourceURL,
-		SourceType:  sourceType,
-		Pattern:     pattern,
-		Shim:        shim,
-		EnvVar:      envVar,
+	versions, err := profiles.RegisterCustomTool(a.rootContext(), a.cfg, definition, func(name string) bool {
+		if cat := a.getCat(); cat != nil {
+			if _, exists := cat.Tool(name); exists {
+				return true
+			}
+		}
+		if a.registry != nil {
+			_, exists := a.registry.Get(name)
+			return exists
+		}
+		return false
 	})
-	if err := a.cfg.Save(); err != nil {
-		// B-05 回滚：Save 失败必须撤销本次的两处副作用，否则磁盘上留下
-		// 一份「config 里没有」的孤儿 manifest，而三重门的第 3 条会让下一次
-		// 添加直接报「manifest 已存在」——用户被自己的失败操作卡住。
-		//   - 内存：截掉本次 append 的 config 记录（「cfg 未变」）；
-		//   - 磁盘：删除本次新建的 manifest。第 3 条门保证进入写入段时
-		//     manifestPath 不存在，因此这里的 Remove 不可能删掉既有文件，
-		//     「只删本次新建的文件」是平凡真值。
-		a.cfg.CustomTools = a.cfg.CustomTools[:len(a.cfg.CustomTools)-1]
-		a.cfgMu.Unlock()
-		if rmErr := os.Remove(manifestPath); rmErr != nil && !os.IsNotExist(rmErr) {
-			logWarn("[custom-tool] rollback of %s failed: %v", manifestPath, rmErr)
-		}
-		return &CustomToolResult{
-			Success: false,
-			Message: fmt.Sprintf("save config: %v", err),
-		}
-	}
 	a.cfgMu.Unlock()
-
-	// --- Reload catalog + live plugin manifests ---
+	if err != nil {
+		return &CustomToolResult{Success: false, Message: err.Error()}
+	}
 	if err := a.reloadCatalog(); err != nil {
-		logWarn("[custom-tool] reload catalog after add: %v", err)
+		return &CustomToolResult{Success: false, Message: fmt.Sprintf("tool saved but reload catalog failed: %v", err), Versions: versions}
 	}
-
-	return &CustomToolResult{
-		Success:  true,
-		Message:  fmt.Sprintf("tool %q added with %d versions", name, len(versions)),
-		Versions: versions,
+	// Imports can install or favorite the new definition without a restart.
+	if a.registry != nil {
+		if cat := a.getCat(); cat != nil {
+			if tool, ok := cat.Tool(name); ok {
+				a.registry.Register(plugin.NewGeneric(tool))
+			}
+		}
 	}
+	return &CustomToolResult{Success: true, Message: fmt.Sprintf("tool %q added with %d versions", name, len(versions)), Versions: versions}
 }
 
 // RemoveCustomTool deletes the on-disk manifest for a custom tool and

@@ -3,9 +3,9 @@
 //   - 29-2（B-06 / P1-19）UseVersion 存在性门：切换到未安装的版本必须
 //     明确报「未安装」，而不是走到 Activate 才失败（旧行为会先建/删
 //     current/<tool> 链接，留下悬挂链接或链接层错误信息）。
-//   - 29-2（B-06）ImportProfile 对 !alreadyInstalled 的 active 项跳过
-//     UseVersion：该项由导入自己的安装路径处理，旧代码对「尚未落地的版本
-//     目录」调用 UseVersion → 假错误进 result.Errors。
+//   - Profile must wait for installation before final explicit activation.
+//     A faulty installer returning nil without a directory must produce a clear
+//     error, while preserving the no-dangling-link existence guard.
 package gui
 
 import (
@@ -63,15 +63,10 @@ type b6InstallRecorder struct {
 	calls [][2]string
 }
 
-// TestImportProfile_ActiveNotInstalled_NoFakeError（修复前红）：
-// active="true" 且尚未安装的工具项，导入后 result.Errors 必须为空。
-//
-// 复现路径：profile 声明 demo@1.0.0（磁盘上没有 install/demo/1.0.0）→
-// installedVersions 判定 !alreadyInstalled → 安装入口被调用 → 旧代码随后
-// 对**尚未落地的版本目录**调用 UseVersion → B-06 存在性门（或旧的 Activate
-// 链接层失败）报错 → result.Errors 多出一条假错误：导入报告「失败」，但
-// 安装其实已按预期发起。B-06 后该项跳过 UseVersion。
-func TestImportProfile_ActiveNotInstalled_NoFakeError(t *testing.T) {
+// InstallTool now waits for session.done, so a nil result must describe a
+// completed installation. If a faulty implementation returns before publishing
+// a directory, explicit activation must report that failure without a dangling link.
+func TestImportProfile_CompletedInstallMissingDirectoryIsRejected(t *testing.T) {
 	base := t.TempDir()
 	reg := plugin.NewRegistry()
 	reg.Register(&guiFakePlugin{name: "demo"})
@@ -107,8 +102,8 @@ func TestImportProfile_ActiveNotInstalled_NoFakeError(t *testing.T) {
 	if len(rec.calls) != 1 || rec.calls[0] != [2]string{"demo", "1.0.0"} {
 		t.Fatalf("安装入口调用记录 = %v, want [[demo 1.0.0]]", rec.calls)
 	}
-	if len(result.Errors) != 0 {
-		t.Fatalf("未安装的 active 项产生了假错误（B-06）: %v（result=%+v）", result.Errors, result)
+	if len(result.Errors) != 1 || !strings.Contains(result.Errors[0], "not installed") {
+		t.Fatalf("missing completed directory must be reported: %+v", result)
 	}
 	if result.Installed != 1 {
 		t.Errorf("result.Installed = %d, want 1", result.Installed)
@@ -116,7 +111,7 @@ func TestImportProfile_ActiveNotInstalled_NoFakeError(t *testing.T) {
 	if result.Failed != 0 {
 		t.Errorf("result.Failed = %d, want 0", result.Failed)
 	}
-	// UseVersion 必须被完全跳过：它会在 current/ 下留下指向不存在版本的链接。
+	// UseVersion must reject the nonexistent target before changing current/.
 	currentLink := filepath.Join(app.getCfg().Core.XMDevDir, "current", "demo")
 	if _, statErr := os.Lstat(currentLink); statErr == nil {
 		t.Error("未安装的版本不得被切换（current/demo 链接出现 = 旧行为）")
